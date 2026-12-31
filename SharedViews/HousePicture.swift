@@ -5,11 +5,13 @@ import WidgetKit
 struct HousePicture<RoomView: View>: View {
     let plan: FloorPlan
     let rooms: [Room]
+    /// What to show, when that is more than the plan.
+    var area: CGRect?
     @ViewBuilder let roomView: (Room, FloorPlan.Space) -> RoomView
     @Environment(\.widgetRenderingMode) private var renderingMode
 
     var body: some View {
-        let bounds = plan.bounds.insetBy(dx: -0.5, dy: -0.5)
+        let bounds = (area ?? plan.bounds).insetBy(dx: -0.5, dy: -0.5)
         // A tinted Home Screen paints everything one color, so there only see-through shapes can be told apart.
         let isTinted = renderingMode != .fullColor
         ZStack {

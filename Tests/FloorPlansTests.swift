@@ -36,4 +36,12 @@ struct FloorPlansTests {
         let attic = Floor(id: "attic", name: "Attic", rooms: [Room(id: "nook", name: "Nook", lights: [], scenes: [])])
         #expect(try #require(FloorPlans.house).plan(for: attic) == nil)
     }
+
+    @Test func `all floors are drawn in one frame, and the garden in its own`() throws {
+        let plans = try #require(FloorPlans.house), garden = plans.plans.filter { !$0.ground.isEmpty }
+        let floors = plans.plans.filter(\.ground.isEmpty), frame = plans.frame(around: try #require(floors.first))
+        #expect(floors.count > 1 && garden.count == 1)
+        #expect(floors.allSatisfy { plans.frame(around: $0) == frame && frame.contains($0.bounds) })
+        #expect(garden.allSatisfy { plans.frame(around: $0) == $0.bounds })
+    }
 }

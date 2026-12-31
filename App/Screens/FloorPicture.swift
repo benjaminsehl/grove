@@ -32,9 +32,9 @@ struct FloorPicture: View {
                 onOpenCar()
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if let plan = FloorPlans.house?.plan(for: floor) {
+        } else if let plans = FloorPlans.house, let plan = plans.plan(for: floor) {
             VStack(spacing: 12) {
-                HousePicture(plan: plan, rooms: floor.rooms) { room, space in
+                HousePicture(plan: plan, rooms: floor.rooms, area: plans.frame(around: plan)) { room, space in
                     PictureRoom(room: room, space: space) { onTap(room) }
                 }
                     .padding(.horizontal)

@@ -18,6 +18,13 @@ struct FloorPlans: Sendable {
             .plan
     }
 
+    /// What to show around a plan: the space that all floors take up together, so they have one scale and line up. The
+    /// garden is larger, and has its own.
+    func frame(around plan: FloorPlan) -> CGRect {
+        guard plan.ground.isEmpty else { return plan.bounds }
+        return plans.filter(\.ground.isEmpty).reduce(plan.bounds) { $0.union($1.bounds) }
+    }
+
     /// The floors of a house that can be drawn.
     func floors(of house: House) -> [Floor] {
         house.floors.filter { plan(for: $0) != nil }
