@@ -99,6 +99,15 @@ actor HomeAssistantService: HouseService {
         return try await socket.past(of: id, since: start).map(\.temperature)
     }
 
+    func place() async throws -> HousePlace {
+        guard let socket else { throw HomeAssistantError.notConnected }
+        let config: [String: JSONValue] = try await socket.fetch(["type": "get_config"])
+        guard let latitude = config["latitude"]?.number, let longitude = config["longitude"]?.number else {
+            throw HomeAssistantError.unexpectedMessage
+        }
+        return HousePlace(latitude: latitude, longitude: longitude)
+    }
+
     func outside(since start: Date) async throws -> OutsideHours {
         guard let socket, let weather = blueprint?.weather else { throw HomeAssistantError.notConnected }
         async let config: [String: JSONValue] = socket.fetch(["type": "get_config"])

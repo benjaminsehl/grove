@@ -1,13 +1,17 @@
 import Foundation
 
-/// Works out from the weather of the last days whether snow lies on the ground, because no weather service that Home
-/// Assistant knows says so.
+/// Works out from the weather of the last days whether snow lies on the ground, because no weather service says so.
 enum SnowCover {
     /// The weather from a moment until the next one.
     struct Spell: Equatable, Sendable {
         let start: Date
         let falling: Outdoors.Falling?
         let degrees: Double
+    }
+
+    /// An hour of weather from a service that measures what falls: snow in centimetres, rain in millimetres.
+    struct Hour: Equatable, Sendable {
+        let snow, rain, degrees: Double
     }
 
     /// How far back to look. Snow older than this has mostly gone, and Home Assistant doesn't keep more by itself.
@@ -24,6 +28,16 @@ enum SnowCover {
             return min(max(depth + change(in: spell.0) * hours, 0), most)
         }
         return depth >= enoughToSee
+    }
+
+    /// The same from measured hours, oldest first. Here depths are in centimetres.
+    static func lies(after hours: [Hour]) -> Bool {
+        let depth = hours.reduce(0.0) { depth, hour in
+            // A mild day takes a few centimetres of snow, and rain takes more.
+            let melt = max(hour.degrees, 0) * 0.12 + hour.rain * 0.2
+            return min(max(depth + hour.snow - melt, 0), 40)
+        }
+        return depth >= 1
     }
 
     /// How much an hour adds. Warm air melts snow, and rain does so faster.

@@ -16,8 +16,9 @@ open Home.xcodeproj
 ```
 
 In the simulator it runs as it is, and opens on a made-up demo house. For an iPhone, first make a file
-`Settings.local.xcconfig` with your own IDs, as `Settings.xcconfig` explains, and generate again. Alerts need a paid Apple
-developer membership. Without one, take `aps-environment` and the time-sensitive line out of `project.yml`.
+`Settings.local.xcconfig` with your own IDs, as `Settings.xcconfig` explains, and generate again. Alerts and Apple's
+weather need a paid Apple developer membership. Without one, take the lines with `aps-environment`, `time-sensitive` and
+`weatherkit` out of `project.yml`.
 
 To use a real house, tap the gear, then Home Assistant, and enter the server's
 address and a long-lived access token (in Home Assistant: your profile, then Security). The token is kept in the
@@ -74,6 +75,7 @@ The shared storage is Home Assistant's own, set by an administrator with `fronte
 | `App/Screens/Drawer` | The scenes and the few controls beside them on the Home screen: a drawer over the house, or beside it on a wide screen |
 | `App/Screens/Settings` | How the first screen shows the house, and the pages behind the gear: this phone and the connection |
 | `App/Alerts` | Letting the house alert this iPhone. What is sent, and when, is up to Home Assistant's automations |
+| `App/Weather` | The weather at the house from Apple’s WeatherKit, for the pictures of the house. Without it they show Home Assistant’s. Heating always goes by Home Assistant’s. Apple’s mark is on the settings page, because Apple asks for it |
 | `App/Presence` | Telling the house when this iPhone leaves and comes home |
 | `App/Spotify` | Signing in to Spotify, playlists, search and shared links |
 | `App/Room3D` | Rooms you can look around in, drawn with Metal from finished pictures |

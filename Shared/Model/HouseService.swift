@@ -11,6 +11,7 @@ protocol HouseService: Sendable {
     func temperatures(of id: Climate.ID, since start: Date) async throws -> [TemperatureReading]
     /// How it was outside since then, and will be for a day or two.
     func outside(since start: Date) async throws -> OutsideHours
+    func place() async throws -> HousePlace
     /// Replaces a heater's plan. It is followed at once if asked for, unless its schedule is paused.
     func save(_ plan: HeatingPlan, for climate: Climate, isFollowed: Bool) async throws
     /// What a camera sees now, as a picture file.
@@ -48,6 +49,7 @@ extension HouseService {
     // house don't have to know about them.
     func hangUp() async {}
     func temperatures(of id: Climate.ID, since start: Date) async throws -> [TemperatureReading] { [] }
+    func place() async throws -> HousePlace { throw HomeAssistantError.notConnected }
     func outside(since start: Date) async throws -> OutsideHours { throw HomeAssistantError.notConnected }
     func save(_ plan: HeatingPlan, for climate: Climate, isFollowed: Bool) async throws { throw HomeAssistantError.notConnected }
     func picture(from id: Camera.ID) async throws -> Data { throw HomeAssistantError.notConnected }

@@ -11,12 +11,12 @@ struct DemoPreview: ViewModifier {
     func body(content: Content) -> some View {
         content
             .environment(session)
-            .environment(store)
             .environment(session.devices)
             .environment(floors)
             .environment(spotify)
             .environment(presence)
             .modifier(HouseLighting(house: store.house))
+            .environment(store)
             .task { await store.run() }
             .tint(.ember)
     }

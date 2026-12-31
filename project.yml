@@ -87,6 +87,8 @@ targets:
         # For the house's alerts. Xcode makes it production for TestFlight.
         aps-environment: development
         com.apple.developer.usernotifications.time-sensitive: true
+        # The weather in the windows. The app's identifier needs WeatherKit switched on as well.
+        com.apple.developer.weatherkit: true
         # Lets the widgets use the app's sign-in and last known house.
         com.apple.security.application-groups: [$(GROVE_GROUP)]
     settings:

@@ -23,6 +23,7 @@ struct SettingsView: View {
                     }
                     schedules
                     SettingsCard { scanRow }
+                    WeatherCredit()
                 }
                 .buttonStyle(.plain)
                 .padding()

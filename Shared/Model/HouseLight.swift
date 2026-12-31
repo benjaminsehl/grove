@@ -113,5 +113,8 @@ struct HouseLight: Hashable, Sendable {
 
 extension House {
     /// The light around it at a moment.
-    func light(at date: Date) -> HouseLight { HouseLight(at: date, sunrise: sunrise, sunset: sunset, outdoors: outdoors) }
+    /// - Parameter sky: the weather from someone who knows it better than Home Assistant.
+    func light(at date: Date, under sky: Outdoors? = nil) -> HouseLight {
+        HouseLight(at: date, sunrise: sunrise, sunset: sunset, outdoors: sky ?? outdoors)
+    }
 }

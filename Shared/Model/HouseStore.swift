@@ -87,6 +87,10 @@ final class HouseStore {
         try await service.artwork(at: url)
     }
 
+    func place() async throws -> HousePlace {
+        try await service.place()
+    }
+
     /// How it was outside since then, and will be for a day or two.
     func outside(since start: Date) async throws -> OutsideHours {
         try await service.outside(since: start)

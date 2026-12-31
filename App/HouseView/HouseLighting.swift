@@ -8,6 +8,8 @@ extension EnvironmentValues {
 /// Lets the whole app follow the light around the house: the pictures of it, and light or dark colors for the pages.
 struct HouseLighting: ViewModifier {
     let house: House?
+    @Environment(HouseStore.self) private var store
+    @State private var weather = AppleWeather()
     @State private var now = Date.now
     /// The sun of the last house seen, so the app opens in the right colors before it has heard from the house.
     @AppStorage("lastSunrise") private var sunrise: Double?
@@ -17,9 +19,11 @@ struct HouseLighting: ViewModifier {
         let light = light
         content
             .environment(\.houseLight, light)
+            .environment(weather)
             .preferredColorScheme(light.isDark ? .dark : .light)
             .onChange(of: house?.sunrise, initial: true) { sunrise = house?.sunrise?.timeIntervalSince1970 ?? sunrise }
             .onChange(of: house?.sunset, initial: true) { sunset = house?.sunset?.timeIntervalSince1970 ?? sunset }
+            .task(id: ObjectIdentifier(store)) { await weather.follow(store) }
             .task {
                 while !Task.isCancelled {
                     now = .now
@@ -41,7 +45,7 @@ struct HouseLighting: ViewModifier {
             )
         }
         #endif
-        return house?.light(at: now) ?? HouseLight(
+        return house?.light(at: now, under: weather.outdoors) ?? HouseLight(
             at: now, sunrise: sunrise.map(Date.init(timeIntervalSince1970:)), sunset: sunset.map(Date.init(timeIntervalSince1970:)),
             outdoors: nil
         )
