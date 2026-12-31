@@ -9,7 +9,8 @@ struct FloorPager: View {
     private let frame: CGRect?
     @Binding var floor: Floor.ID
     let angle: HouseAngle
-    /// How many times as wide as this view the house may be. What doesn't fit is a sideways drag away.
+    /// How many times as wide as this view the house may be. What doesn't fit is a sideways drag away. A house without
+    /// pictures is drawn, and always fits.
     let spread: CGFloat
     /// How far the marker stays above the lower edge.
     let markerLift: CGFloat
@@ -41,7 +42,7 @@ struct FloorPager: View {
         _floor = floor
         _move = State(initialValue: HouseMove(floor: floors.firstIndex { $0.id == floor.wrappedValue } ?? 0))
         self.angle = angle
-        self.spread = spread
+        self.spread = frame == nil ? 1 : spread
         self.markerLift = markerLift
         self.chosenRoom = chosenRoom
         self.onTap = onTap

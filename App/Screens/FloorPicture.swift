@@ -37,6 +37,7 @@ struct FloorPicture: View {
                 HousePicture(plan: plan, rooms: floor.rooms) { room, space in
                     PictureRoom(room: room, space: space) { onTap(room) }
                 }
+                    .padding(.horizontal)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 others(floor.rooms.filter { plan.space(for: $0) == nil })
             }

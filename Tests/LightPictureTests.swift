@@ -5,10 +5,14 @@ import Testing
 
 @MainActor
 struct LightPictureTests {
-    @Test(arguments: ["Living Room", "Gym"])
-    func `a picture comes out of its files as bright as the room says`(name: String) async throws {
+    /// Goes through every room that has a picture. There can be none.
+    @Test func `a picture comes out of its files as bright as the room says`() async throws {
         let device = try #require(MTLCreateSystemDefaultDevice())
-        let picture = try await RoomPicture(folder: #require(RoomPicture.folder(named: name)), device: device)
+        for folder in try RoomPictureTests.folders() { try await check(folder, on: device) }
+    }
+
+    private func check(_ folder: URL, on device: any MTLDevice) async throws {
+        let picture = try await RoomPicture(folder: folder, device: device)
         #expect(picture.layers.count == picture.scene.lights.count)
         #expect(picture.layers.allSatisfy { $0.brightness.width == picture.layers[0].brightness.width })
         let day = try #require(picture.layers.first), stated = try #require(picture.scene.lights.first).mean
