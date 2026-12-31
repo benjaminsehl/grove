@@ -1,0 +1,34 @@
+# The Mac's camera settings. ${NAME} is a secret from the Keychain, see README.md.
+# Everything but RTSP stays on this Mac.
+app:
+  modules: [api, rtsp, mp4, mjpeg, homekit, exec, ffmpeg, recorder, srtp]
+
+api:
+  listen: "127.0.0.1:1984"
+
+rtsp:
+  listen: ":8554"           # Home Assistant reads from here, with this password
+  username: grove
+  password: ${RTSP_PASSWORD}
+
+streams:
+  # Two streams for each camera: what it sends, and the same with sound that browsers and iPhones can play.
+  # The name is for the log.
+  PORCH_RAW: "${PORCH_CAMERA}#keyframe=fir#name=PORCH"
+  PORCH:
+    - "rtsp://127.0.0.1:8554/PORCH_RAW#media=video#keyframe=resetup#gop=1"
+    - "ffmpeg:PORCH_RAW#audio=opus#input=rtsp"
+
+preload:
+  PORCH: "video&audio"    # always running, so it starts at once
+
+# Records nothing until this is filled in, see ../README.md.
+# recorder:
+#   folder: /Users/me/Movies/Grove   # on the Mac's own disk
+#   archive: /Volumes/Security       # on the NAS
+#   keep_days: 30                    # about 700 GB for each camera
+#   keep_here_hours: 1               # on the Mac, the rest plays from the NAS
+#   keep_free_gb: 8                  # on both
+#   cameras:                         # until the app changes it: live, picture or sound (with the picture)
+#     PORCH: sound
+#   home_assistant: http://homeassistant.local:8123

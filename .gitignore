@@ -1,0 +1,12 @@
+.DS_Store
+Settings.local.xcconfig
+.build/
+DerivedData/
+*.xcodeproj/
+.semguard/cache/
+
+# Home Assistant tokens and house data never go in this repo.
+*.token
+.env*
+Private/
+__pycache__/

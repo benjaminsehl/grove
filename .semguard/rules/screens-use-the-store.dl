@@ -1,0 +1,2 @@
+% Screens read and change the house through HouseStore, never through the Home Assistant connection.
+ref(_, Target, _, File, Line), matchesRegex(File, "^(App/Screens|SharedViews|Watch/Screens)/"), matchesRegex(Target, "(HomeAssistantSocket|HomeAssistantService|HouseBlueprint)$")

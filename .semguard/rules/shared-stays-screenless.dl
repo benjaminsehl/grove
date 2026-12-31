@@ -1,0 +1,2 @@
+% Shared code has no screens, so iPhone, iPad and Apple Watch can all use it. Put views in App, Watch or SharedViews.
+swift:import(File, Module, Line), startsWith(File, "Shared/"), matchesRegex(Module, "^(SwiftUI|UIKit|WatchKit)$")

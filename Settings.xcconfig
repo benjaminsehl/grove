@@ -1,0 +1,12 @@
+// What is yours. Copy the lines you change to Settings.local.xcconfig, which git leaves alone.
+
+// The app's ID. The widgets, the Watch app and the rest add to it.
+GROVE_ID = com.example.Grove
+// The app group that the app and its widgets share. It has to begin with "group.".
+GROVE_GROUP = group.com.example.Grove
+// Your team at developer.apple.com, ten letters and digits.
+DEVELOPMENT_TEAM =
+// From developer.spotify.com, for finding music. Without it, the rest works.
+SPOTIFY_CLIENT_ID =
+
+#include? "Settings.local.xcconfig"

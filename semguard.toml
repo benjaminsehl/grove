@@ -1,0 +1,12 @@
+# semguard: rules over this program's graph. See https://github.com/leostera/semguard.
+# Run `semguard check` before each commit.
+
+[files]
+exclude = []
+
+[rules]
+packs = ["swift", "structure"]
+dir = ".semguard/rules"
+warn = []
+deny = []
+off = []

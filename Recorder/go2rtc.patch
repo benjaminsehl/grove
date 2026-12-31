@@ -1,0 +1,1524 @@
+diff -ruN a/internal/homekit/homekit.go b/internal/homekit/homekit.go
+--- a/internal/homekit/homekit.go	2026-12-30 15:27:52.410233206 +0000
++++ b/internal/homekit/homekit.go	2026-12-30 16:48:07.972439951 +0000
+@@ -3,7 +3,9 @@
+ import (
+ 	"errors"
+ 	"net/http"
++	"net/url"
+ 	"strings"
++	"time"
+ 
+ 	"github.com/AlexxIT/go2rtc/internal/api"
+ 	"github.com/AlexxIT/go2rtc/internal/app"
+@@ -14,6 +16,7 @@
+ 	"github.com/AlexxIT/go2rtc/pkg/hap/camera"
+ 	"github.com/AlexxIT/go2rtc/pkg/homekit"
+ 	"github.com/AlexxIT/go2rtc/pkg/mdns"
++	rtp "github.com/AlexxIT/go2rtc/pkg/srtp"
+ 	"github.com/rs/zerolog"
+ )
+ 
+@@ -134,15 +137,40 @@
+ 	}
+ 
+ 	rawURL, rawQuery, _ := strings.Cut(rawURL, "#")
++	query := streams.ParseQuery(rawQuery)
+ 	client, err := homekit.Dial(rawURL, srtp.Server)
+-	if client != nil && rawQuery != "" {
+-		query := streams.ParseQuery(rawQuery)
++	if err != nil {
++		log.Warn().Err(err).Str("camera", query.Get("name")).Msg("[homekit] can't connect")
++		return nil, err
++	}
++	if u, _ := url.Parse(rawURL); u != nil && client.RemoteAddr != u.Host {
++		log.Info().Str("camera", query.Get("name")).Msg("[homekit] found at another address than in the settings")
++	}
++	if rawQuery != "" {
+ 		client.MaxWidth = core.Atoi(query.Get("maxwidth"))
+ 		client.MaxHeight = core.Atoi(query.Get("maxheight"))
+ 		client.Bitrate = parseBitrate(query.Get("bitrate"))
++		client.Keyframe = query.Get("keyframe")
++		log := log.With().Str("camera", query.Get("name")).Logger() // more than one camera writes to the log
++		client.OnKeyframe = func(reason string, err error) {
++			log.Info().Err(err).Str("way", client.Keyframe).Str("reason", reason).Msg("[homekit] asked for a full picture")
++		}
++		client.OnLost = func(loss rtp.Loss) {
++			log.Info().Int("missing", loss.Missing).Int("held", loss.Held).Dur("waited", loss.Waited).Msg("[homekit] video packets lost")
++		}
++		client.OnLate = func(after time.Duration) {
++			log.Info().Dur("after", after).Msg("[homekit] a lost video packet came after all")
++		}
++		client.OnSession = func(event string) {
++			log.Info().Str("event", event).Msg("[homekit] session")
++		}
++		client.OnTraffic = func(t homekit.Traffic) {
++			log.Info().Int("packets", t.Packets).Int("kb", t.Bytes/1000).Int("lost", t.Lost).Int("asked", t.Asked).
++				Dur("silence", t.Silence).Msg("[homekit] minute")
++		}
+ 	}
+ 
+-	return client, err
++	return client, nil
+ }
+ 
+ func resolve(host string) *server {
+diff -ruN a/internal/homekit/homekit_test.go b/internal/homekit/homekit_test.go
+--- a/internal/homekit/homekit_test.go	1970-01-01 00:00:00.000000000 +0000
++++ b/internal/homekit/homekit_test.go	2026-12-30 16:03:31.424239883 +0000
+@@ -0,0 +1,16 @@
++package homekit
++
++import (
++	"testing"
++
++	"github.com/AlexxIT/go2rtc/internal/srtp"
++	rtp "github.com/AlexxIT/go2rtc/pkg/srtp"
++)
++
++// A nil *Client in a core.Producer is not nil, and whoever stops it crashes.
++func TestNoProducerWithoutCamera(t *testing.T) {
++	srtp.Server = rtp.NewServer(":0")
++	if conn, err := streamHandler("homekit://127.0.0.1:1?device_id=x#name=DEN"); err == nil || conn != nil {
++		t.Fatalf("got %#v, %v", conn, err)
++	}
++}
+diff -ruN a/internal/rtsp/rtsp.go b/internal/rtsp/rtsp.go
+--- a/internal/rtsp/rtsp.go	2026-12-30 15:27:52.413622986 +0000
++++ b/internal/rtsp/rtsp.go	2026-12-30 15:27:52.662566203 +0000
+@@ -221,6 +221,13 @@
+ 				})
+ 			}
+ 
++			switch query.Get("gop") {
++			case "original":
++				conn.Replay = core.ReplayOriginal
++			case "0":
++				conn.Replay = core.ReplayNone
++			}
++
+ 			if s := query.Get("pkt_size"); s != "" {
+ 				conn.PacketSize = uint16(core.Atoi(s))
+ 			}
+diff -ruN a/internal/streams/producer.go b/internal/streams/producer.go
+--- a/internal/streams/producer.go	2026-12-30 15:27:52.415122067 +0000
++++ b/internal/streams/producer.go	2026-12-30 15:27:52.662622094 +0000
+@@ -10,6 +10,7 @@
+ 	"time"
+ 
+ 	"github.com/AlexxIT/go2rtc/pkg/core"
++	"github.com/AlexxIT/go2rtc/pkg/h264"
+ 	"github.com/AlexxIT/go2rtc/pkg/transcode"
+ )
+ 
+@@ -155,6 +156,7 @@
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	p.keepGOP(track)
+ 
+ 	p.receivers = append(p.receivers, track)
+ 
+@@ -329,6 +331,7 @@
+ 					continue
+ 				}
+ 
++				p.keepGOP(track)
+ 				receiver.Replace(track)
+ 				p.receivers[i] = track
+ 				break
+@@ -358,6 +361,14 @@
+ 	go p.worker(conn, workerID)
+ }
+ 
++// keepGOP lets new consumers start at the last keyframe, for sources with `#gop=1`.
++func (p *Producer) keepGOP(track *core.Receiver) {
++	_, options, _ := strings.Cut(p.source(), "#")
++	if ParseQuery(options).Get("gop") == "1" && track.Codec.Name == core.CodecH264 && track.Codec.IsRTP() {
++		track.KeepGOP(h264.IsKeyframeStart)
++	}
++}
++
+ // pruneSenders forgets backchannel tracks that no longer have downstream senders.
+ // The producer may outlive the consumer, for example during continuous recording.
+ // Caller holds p.mu.
+diff -ruN a/internal/streams/streams.go b/internal/streams/streams.go
+--- a/internal/streams/streams.go	2026-12-30 15:27:52.415575024 +0000
++++ b/internal/streams/streams.go	2026-12-30 15:27:52.662728874 +0000
+@@ -44,13 +44,25 @@
+ 			}
+ 		}
+ 		for name, rawQuery := range cfg.Preload {
+-			if err := AddPreload(name, rawQuery); err != nil {
+-				log.Error().Err(err).Caller().Send()
+-			}
++			go keepPreloading(name, rawQuery)
+ 		}
+ 	})
+ }
+ 
++const preloadRetry = 15 * time.Second
++
++// keepPreloading tries until it works, because the camera can be away when go2rtc starts.
++func keepPreloading(name, rawQuery string) {
++	for {
++		err := AddPreload(name, rawQuery)
++		if err == nil {
++			return
++		}
++		log.Warn().Err(err).Str("stream", name).Msg("[streams] preload, will try again")
++		time.Sleep(preloadRetry)
++	}
++}
++
+ func New(name string, sources ...string) (*Stream, error) {
+ 	for _, source := range sources {
+ 		if !HasProducer(source) {
+diff -ruN a/pkg/core/gop.go b/pkg/core/gop.go
+--- a/pkg/core/gop.go	1970-01-01 00:00:00.000000000 +0000
++++ b/pkg/core/gop.go	2026-12-30 15:27:52.662789279 +0000
+@@ -0,0 +1,152 @@
++package core
++
++import (
++	"time"
++)
++
++// ReplayMode says what a new sender gets from a receiver that keeps the last pictures.
++type ReplayMode byte
++
++const (
++	ReplayFast     ReplayMode = iota // for a live viewer, see Receiver.attach
++	ReplayOriginal                   // original times, for a recorder
++	ReplayNone                       // only new packets
++)
++
++const (
++	askAgain      = 500 * time.Millisecond // a source can skip a request that comes soon after another
++	askTimes      = 10
++	replayPackets = 3500                       // a longer GOP is not kept, a sender's queue has room for 4096
++	replayStep    = 90                         // 1 ms on the video clock
++	replayRate    = 24_000_000 / 8             // bytes per second, a burst would overflow a slow link
++	replayRest    = 2 * time.Millisecond       // shorter sleeps are not exact
++	replayMinimum = int(replayRate * 2 / 1000) // bytes sent between two rests
++)
++
++// gop keeps the packets since the last keyframe.
++type gop struct {
++	isKeyframe func(payload []byte) bool
++	packets    []*Packet
++}
++
++func (g *gop) add(packet *Packet) {
++	switch {
++	case g.isKeyframe == nil:
++		return
++	case g.isKeyframe(packet.Payload):
++		// SPS, PPS and all parts of one keyframe share a timestamp
++		if len(g.packets) == 0 || packet.Timestamp != g.packets[0].Timestamp {
++			g.packets = nil
++		}
++	case len(g.packets) == 0:
++		return // wait for a keyframe
++	}
++
++	if len(g.packets) == replayPackets {
++		g.packets = nil
++		return
++	}
++	g.packets = append(g.packets, packet)
++}
++
++// replay returns copies of the packets with the times for this mode.
++func (g *gop) replay(mode ReplayMode) []*Packet {
++	if mode == ReplayNone || len(g.packets) == 0 {
++		return nil
++	}
++
++	packets := make([]*Packet, len(g.packets))
++	timestamp := g.packets[len(g.packets)-1].Timestamp
++	for i := len(packets) - 1; i >= 0; i-- {
++		clone := *g.packets[i]
++		packets[i] = &clone
++		if mode == ReplayOriginal {
++			continue
++		}
++		if i < len(packets)-1 && clone.Timestamp != g.packets[i+1].Timestamp {
++			timestamp -= replayStep
++		}
++		clone.Timestamp = timestamp
++	}
++	return packets
++}
++
++// KeepGOP makes the receiver keep its packets since the last keyframe, for new senders.
++func (r *Receiver) KeepGOP(isKeyframe func(payload []byte) bool) {
++	r.mu.Lock()
++	r.gop.isKeyframe = isKeyframe
++	r.mu.Unlock()
++}
++
++// attach replays the kept packets and adds the sender in one step,
++// so that no packet is lost or doubled between the two.
++//
++// A live viewer of a source that can be asked for a keyframe gets the last
++// keyframe only, and then waits for the next one. All pictures since then would
++// be too much at once for a slow link. Other sources replay all of them, 1 ms
++// apart, so that the viewer catches up.
++func (r *Receiver) attach(s *Sender) {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++
++	packets := r.gop.replay(s.Replay)
++	still := s.Replay == ReplayFast && r.keyframe != nil
++	if still {
++		packets = firstPicture(packets)
++	}
++	if len(packets) > 0 {
++		s.mu.Lock()
++		s.replaying = true
++		if still {
++			s.waitKeyframe = r.gop.isKeyframe
++			go s.askKeyframe(r)
++		}
++		s.mu.Unlock()
++	}
++	for _, packet := range packets {
++		s.push(packet)
++	}
++
++	r.childs = append(r.childs, &s.Node)
++
++	s.mu.Lock()
++	s.parent = &r.Node
++	s.mu.Unlock()
++}
++
++// askKeyframe asks until the sender got its keyframe. The first request comes
++// from the stream, when it adds the consumer.
++func (s *Sender) askKeyframe(r *Receiver) {
++	for range askTimes {
++		time.Sleep(askAgain)
++
++		s.mu.Lock()
++		done := s.waitKeyframe == nil || s.buf == nil
++		s.mu.Unlock()
++		if done {
++			return
++		}
++		r.RequestKeyframe()
++	}
++}
++
++func firstPicture(packets []*Packet) []*Packet {
++	for i, packet := range packets {
++		if packet.Timestamp != packets[0].Timestamp {
++			return packets[:i]
++		}
++	}
++	return packets
++}
++
++// pacer spreads a replay over time, until the sender's queue is empty.
++type pacer struct {
++	bytes int
++}
++
++func (p *pacer) sent(n int) {
++	if p.bytes += n; p.bytes >= replayMinimum {
++		time.Sleep(max(replayRest, time.Duration(p.bytes)*time.Second/replayRate))
++		p.bytes = 0
++	}
++}
+diff -ruN a/pkg/core/gop_test.go b/pkg/core/gop_test.go
+--- a/pkg/core/gop_test.go	1970-01-01 00:00:00.000000000 +0000
++++ b/pkg/core/gop_test.go	2026-12-30 15:27:52.662808471 +0000
+@@ -0,0 +1,96 @@
++package core
++
++import (
++	"reflect"
++	"testing"
++	"time"
++
++	"github.com/pion/rtp"
++)
++
++func gopPacket(seq uint16, timestamp uint32, kind byte) *Packet {
++	return &Packet{Header: rtp.Header{SequenceNumber: seq, Timestamp: timestamp}, Payload: []byte{kind}}
++}
++
++func TestReplay(t *testing.T) {
++	codec := &Codec{Name: CodecH264, ClockRate: 90000}
++	join := func(r *Receiver, mode ReplayMode) (sender *Sender, got chan *Packet) {
++		got = make(chan *Packet, 5000)
++		sender = NewSender(nil, codec)
++		sender.Replay = mode
++		sender.Handler = func(p *Packet) { got <- p }
++		sender.WithParent(r).Start()
++		return
++	}
++	read := func(got chan *Packet, n int) (seqs []uint16, times []uint32) {
++		for range n {
++			select {
++			case p := <-got:
++				seqs = append(seqs, p.SequenceNumber)
++				times = append(times, p.Timestamp)
++			case <-time.After(time.Second):
++				t.Fatal("missing packet")
++			}
++		}
++		equal(t, 0, len(got))
++		return
++	}
++
++	r := NewReceiver(nil, codec)
++	r.KeepGOP(func(b []byte) bool { return b[0] == 'K' })
++	r.Input(gopPacket(1, 1000, 'P')) // before the first keyframe
++	r.Input(gopPacket(2, 5000, 'K')) // an old GOP
++	r.Input(gopPacket(3, 9000, 'K')) // two parts of one keyframe
++	r.Input(gopPacket(4, 9000, 'K'))
++	r.Input(gopPacket(5, 13500, 'P'))
++	r.Input(gopPacket(6, 18000, 'P'))
++
++	fast, a := join(r, ReplayFast)
++	original, b := join(r, ReplayOriginal)
++	none, c := join(r, ReplayNone)
++	r.Input(gopPacket(7, 22500, 'P'))
++
++	seqs, times := read(a, 5)
++	equal(t, []uint16{3, 4, 5, 6, 7}, seqs)
++	equal(t, []uint32{17820, 17820, 17910, 18000, 22500}, times)
++	seqs, times = read(b, 5)
++	equal(t, []uint16{3, 4, 5, 6, 7}, seqs)
++	equal(t, []uint32{9000, 9000, 13500, 18000, 22500}, times)
++	seqs, _ = read(c, 1)
++	equal(t, []uint16{7}, seqs)
++
++	fast.Close()
++	original.Close()
++	none.Close()
++
++	// a source that can be asked: the last keyframe, then nothing until the next
++	asked := make(chan struct{}, askTimes)
++	r.OnKeyframe(func() { asked <- struct{}{} })
++	still, d := join(r, ReplayFast)
++	r.Input(gopPacket(8, 27000, 'P'))
++	select {
++	case <-asked: // nobody else did, so the sender asks
++	case <-time.After(2 * askAgain):
++		t.Fatal("not asked")
++	}
++	r.Input(gopPacket(9, 31500, 'K'))
++	r.Input(gopPacket(10, 36000, 'P'))
++	seqs, _ = read(d, 4)
++	equal(t, []uint16{3, 4, 9, 10}, seqs)
++	still.Close()
++
++	// a GOP that is too long is not kept, the next one is
++	for i := range replayPackets - 1 {
++		r.Input(gopPacket(uint16(i), uint32(30000+i), 'P'))
++	}
++	equal(t, 0, len(r.gop.packets))
++	r.Input(gopPacket(9, 9999999, 'K'))
++	equal(t, 1, len(r.gop.packets))
++}
++
++func equal(t *testing.T, want, got any) {
++	t.Helper()
++	if !reflect.DeepEqual(want, got) {
++		t.Fatalf("want %v, got %v", want, got)
++	}
++}
+diff -ruN a/pkg/core/source.go b/pkg/core/source.go
+--- a/pkg/core/source.go	1970-01-01 00:00:00.000000000 +0000
++++ b/pkg/core/source.go	2026-12-30 15:27:52.662839407 +0000
+@@ -0,0 +1,14 @@
++package core
++
++// SourceCodec is the codec of what this node reads from now. After a reconnect it can differ from the node's own,
++// for example in the picture settings that a camera only sends when the connection starts.
++func (n *Node) SourceCodec() *Codec {
++	n.mu.Lock()
++	parent := n.parent
++	n.mu.Unlock()
++
++	if parent == nil {
++		return n.Codec
++	}
++	return parent.Codec
++}
+diff -ruN a/pkg/core/track.go b/pkg/core/track.go
+--- a/pkg/core/track.go	2026-12-30 15:27:52.423825175 +0000
++++ b/pkg/core/track.go	2026-12-30 15:27:52.662886112 +0000
+@@ -19,6 +19,8 @@
+ 
+ 	Bytes   int `json:"bytes,omitempty"`
+ 	Packets int `json:"packets,omitempty"`
++
++	gop gop
+ }
+ 
+ func NewReceiver(media *Media, codec *Codec) *Receiver {
+@@ -30,6 +32,7 @@
+ 		r.mu.Lock()
+ 		r.Bytes += len(packet.Payload)
+ 		r.Packets++
++		r.gop.add(packet)
+ 		childs := r.childs
+ 		r.mu.Unlock()
+ 
+@@ -75,8 +78,12 @@
+ 	Packets int `json:"packets,omitempty"`
+ 	Drops   int `json:"drops,omitempty"`
+ 
+-	buf  chan *Packet
+-	done chan struct{}
++	Replay ReplayMode `json:"-"` // set it before WithParent
++
++	replaying    bool
++	waitKeyframe func(payload []byte) bool // drop packets until this one
++	buf          chan *Packet
++	done         chan struct{}
+ }
+ 
+ func NewSender(media *Media, codec *Codec) *Sender {
+@@ -102,15 +109,16 @@
+ 	}
+ 	s.Input = func(packet *Packet) {
+ 		s.mu.Lock()
+-		// unblock write to nil chan - OK, write to closed chan - panic
+-		select {
+-		case s.buf <- packet:
+-			s.Bytes += len(packet.Payload)
+-			s.Packets++
+-		default:
+-			s.Drops++
++		if s.waitKeyframe != nil {
++			if !s.waitKeyframe(packet.Payload) {
++				s.mu.Unlock()
++				return
++			}
++			s.waitKeyframe = nil
+ 		}
+ 		s.mu.Unlock()
++
++		s.push(packet)
+ 	}
+ 	s.Output = func(packet *Packet) {
+ 		s.Handler(packet)
+@@ -118,6 +126,19 @@
+ 	return s
+ }
+ 
++func (s *Sender) push(packet *Packet) {
++	s.mu.Lock()
++	// unblock write to nil chan - OK, write to closed chan - panic
++	select {
++	case s.buf <- packet:
++		s.Bytes += len(packet.Payload)
++		s.Packets++
++	default:
++		s.Drops++
++	}
++	s.mu.Unlock()
++}
++
+ // Deprecated: should be removed
+ func (s *Sender) HandleRTP(parent *Receiver) {
+ 	s.WithParent(parent)
+@@ -130,7 +151,7 @@
+ }
+ 
+ func (s *Sender) WithParent(parent *Receiver) *Sender {
+-	s.Node.WithParent(&parent.Node)
++	parent.attach(s)
+ 	return s
+ }
+ 
+@@ -145,8 +166,17 @@
+ 
+ 	// pass buf directly so that it's impossible for buf to be nil
+ 	go func(buf chan *Packet) {
++		var pace pacer
+ 		for packet := range buf {
+ 			s.Output(packet)
++
++			s.mu.Lock()
++			s.replaying = s.replaying && len(buf) > 0
++			replaying := s.replaying
++			s.mu.Unlock()
++			if replaying {
++				pace.sent(len(packet.Payload))
++			}
+ 		}
+ 		close(s.done)
+ 	}(s.buf)
+diff -ruN a/pkg/h264/keyframe.go b/pkg/h264/keyframe.go
+--- a/pkg/h264/keyframe.go	1970-01-01 00:00:00.000000000 +0000
++++ b/pkg/h264/keyframe.go	2026-12-30 15:27:52.662943318 +0000
+@@ -0,0 +1,33 @@
++package h264
++
++// IsKeyframeStart reports whether an RTP payload holds an SPS, a keyframe, or the first part of either.
++func IsKeyframeStart(b []byte) bool {
++	if len(b) < 2 {
++		return false
++	}
++	switch t := b[0] & 31; t {
++	case 5, 7:
++		return true
++	case 24:
++		return len(b) > 3 && (b[3]&31 == 7 || b[3]&31 == 5)
++	case 28:
++		return b[1]&0x80 != 0 && (b[1]&31 == 5 || b[1]&31 == 7)
++	}
++	return false
++}
++
++// HasSPS reports whether an RTP payload holds the picture settings, or the first part of them.
++func HasSPS(b []byte) bool {
++	if len(b) < 2 {
++		return false
++	}
++	switch b[0] & 31 {
++	case 7:
++		return true
++	case 24:
++		return len(b) > 3 && b[3]&31 == 7
++	case 28:
++		return b[1]&0x80 != 0 && b[1]&31 == 7
++	}
++	return false
++}
+diff -ruN a/pkg/hap/camera/stream.go b/pkg/hap/camera/stream.go
+--- a/pkg/hap/camera/stream.go	2026-12-30 15:27:52.433137744 +0000
++++ b/pkg/hap/camera/stream.go	2026-12-30 15:27:52.662981290 +0000
+@@ -9,6 +9,7 @@
+ )
+ 
+ type Stream struct {
++	config  *SelectedStreamConfiguration
+ 	id      string
+ 	client  *hap.Client
+ 	service *hap.Service
+@@ -76,9 +77,17 @@
+ 		return nil, err
+ 	}
+ 
++	stream.config = config
+ 	return stream, nil
+ }
+ 
++// Reconfigure repeats the running stream's settings, which some cameras answer with a full picture.
++func (s *Stream) Reconfigure() error {
++	config := *s.config
++	config.Control.Command = SessionCommandReconfigure
++	return s.SetStreamConfig(&config)
++}
++
+ // GetFreeStream search free streaming service.
+ // Usual every HomeKit camera can stream only to two clients simultaniosly.
+ // So it has two similar services for streaming.
+diff -ruN a/pkg/homekit/producer.go b/pkg/homekit/producer.go
+--- a/pkg/homekit/producer.go	2026-12-30 15:27:52.548110789 +0000
++++ b/pkg/homekit/producer.go	2026-12-30 15:29:06.134717545 +0000
+@@ -5,6 +5,7 @@
+ 	"fmt"
+ 	"math/rand"
+ 	"net"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/AlexxIT/go2rtc/pkg/core"
+@@ -29,9 +30,17 @@
+ 
+ 	stream *camera.Stream
+ 
+-	MaxWidth  int `json:"-"`
+-	MaxHeight int `json:"-"`
+-	Bitrate   int `json:"-"` // in bits/s
++	MaxWidth   int                            `json:"-"`
++	MaxHeight  int                            `json:"-"`
++	Bitrate    int                            `json:"-"` // in bits/s
++	Keyframe   string                         `json:"-"` // how to ask for a full picture: pli, fir or reconfigure
++	OnKeyframe func(reason string, err error) `json:"-"`
++	OnLost     func(loss srtp.Loss)           `json:"-"`
++	OnLate     func(after time.Duration)      `json:"-"`
++	OnTraffic  func(traffic Traffic)          `json:"-"` // every minute
++	OnSession  func(event string)             `json:"-"` // why it starts and ends
++
++	asked atomic.Int32
+ }
+ 
+ func Dial(rawURL string, server *srtp.Server) (*Client, error) {
+@@ -150,16 +159,42 @@
+ 		return err
+ 	}
+ 
+-	c.srtp.AddSession(c.videoSession)
+-	c.srtp.AddSession(c.audioSession)
++	if err = c.srtp.AddSession(c.videoSession); err != nil {
++		return err
++	}
++	if err = c.srtp.AddSession(c.audioSession); err != nil {
++		return err
++	}
+ 
+ 	deadline := time.NewTimer(core.ConnDeadline)
+ 
+ 	if videoTrack != nil {
++		var keyframer *srtp.Keyframer
++		if c.Keyframe != "" {
++			keyframer = &srtp.Keyframer{Ask: c.askKeyframe}
++			videoTrack.OnKeyframe(keyframer.Viewer)
++		}
++		var meter trafficMeter // used by one goroutine, the one that reads all packets
++		lost := func(loss srtp.Loss) {
++			meter.Lost += loss.Missing
++			if c.OnLost != nil {
++				c.OnLost(loss)
++			}
++		}
++		order := &srtp.Reorderer{Lost: lost, Late: c.OnLate, Output: func(packet *rtp.Packet) {
++			if keyframer != nil {
++				keyframer.Packet(packet)
++			}
++			videoTrack.WriteRTP(packet)
++		}}
+ 		c.videoSession.OnReadRTP = func(packet *rtp.Packet) {
+ 			deadline.Reset(core.ConnDeadline)
+-			videoTrack.WriteRTP(packet)
+ 			c.Recv += len(packet.Payload)
++			order.Packet(packet)
++			if traffic, isOver := meter.add(len(packet.Payload), time.Now()); isOver && c.OnTraffic != nil {
++				traffic.Asked = int(c.asked.Swap(0))
++				c.OnTraffic(traffic)
++			}
+ 		}
+ 
+ 		if audioTrack != nil {
+@@ -180,12 +215,37 @@
+ 		c.audioSession.OnReadRTP = timekeeper(c.audioSession.OnReadRTP)
+ 	}
+ 
++	c.tell("started")
+ 	<-deadline.C
++	c.tell("nothing came for 5 seconds")
+ 
+ 	return nil
+ }
+ 
++func (c *Client) tell(event string) {
++	if c.OnSession != nil {
++		c.OnSession(event)
++	}
++}
++
++func (c *Client) askKeyframe(reason string) {
++	c.asked.Add(1)
++	var err error
++	switch c.Keyframe {
++	case "pli":
++		err = c.videoSession.RequestKeyframe(false)
++	case "fir":
++		err = c.videoSession.RequestKeyframe(true)
++	case "reconfigure":
++		err = c.stream.Reconfigure()
++	}
++	if c.OnKeyframe != nil {
++		c.OnKeyframe(reason, err)
++	}
++}
++
+ func (c *Client) Stop() error {
++	c.tell("closed")
+ 	if c.videoSession != nil && c.videoSession.Remote != nil {
+ 		c.srtp.DelSession(c.videoSession)
+ 	}
+diff -ruN a/pkg/homekit/traffic.go b/pkg/homekit/traffic.go
+--- a/pkg/homekit/traffic.go	1970-01-01 00:00:00.000000000 +0000
++++ b/pkg/homekit/traffic.go	2026-12-30 15:29:06.120192045 +0000
+@@ -0,0 +1,34 @@
++package homekit
++
++import "time"
++
++// Traffic is what a camera's video was like for a minute.
++type Traffic struct {
++	Packets int
++	Bytes   int
++	Lost    int
++	Asked   int           // for a full picture
++	Silence time.Duration // the longest time without a packet
++}
++
++type trafficMeter struct {
++	Traffic
++	since, last time.Time
++}
++
++// add returns the last minute's traffic when it is over.
++func (m *trafficMeter) add(bytes int, now time.Time) (done Traffic, isOver bool) {
++	if m.since.IsZero() {
++		m.since, m.last = now, now
++	}
++	m.Silence = max(m.Silence, now.Sub(m.last))
++	m.last = now
++	m.Packets++
++	m.Bytes += bytes
++	if now.Sub(m.since) < time.Minute {
++		return
++	}
++	done = m.Traffic
++	m.Traffic, m.since = Traffic{}, now
++	return done, true
++}
+diff -ruN a/pkg/homekit/traffic_test.go b/pkg/homekit/traffic_test.go
+--- a/pkg/homekit/traffic_test.go	1970-01-01 00:00:00.000000000 +0000
++++ b/pkg/homekit/traffic_test.go	2026-12-30 15:29:06.121435961 +0000
+@@ -0,0 +1,24 @@
++package homekit
++
++import (
++	"testing"
++	"time"
++)
++
++func TestTrafficIsToldEachMinute(t *testing.T) {
++	var m trafficMeter
++	start := time.Now()
++	for i := range 119 {
++		if _, isOver := m.add(10, start.Add(time.Duration(i)*time.Second/2)); isOver {
++			t.Fatal("too soon")
++		}
++	}
++	m.Lost = 3
++	got, isOver := m.add(10, start.Add(62*time.Second))
++	if want := (Traffic{Packets: 120, Bytes: 1200, Lost: 3, Silence: 3 * time.Second}); !isOver || got != want {
++		t.Fatalf("got %+v, want %+v", got, want)
++	}
++	if m.Traffic != (Traffic{}) {
++		t.Fatal("begins anew")
++	}
++}
+diff -ruN a/pkg/mdns/client.go b/pkg/mdns/client.go
+--- a/pkg/mdns/client.go	2026-12-30 15:27:52.550566659 +0000
++++ b/pkg/mdns/client.go	2026-12-30 16:48:07.971930378 +0000
+@@ -105,7 +105,9 @@
+ 	}
+ 
+ 	if err := b.ListenMulticastUDP(); err != nil {
+-		return err
++		if err2 := b.listenAnyPort(); err2 != nil {
++			return errors.Join(err, err2)
++		}
+ 	}
+ 
+ 	defer b.Close()
+@@ -113,6 +115,17 @@
+ 	return b.Browse(onentry)
+ }
+ 
++// listenAnyPort is for when the system's own service doesn't share port 5353, as on macOS. Devices answer a question from
++// another port directly (RFC 6762, Section 6.7).
++func (b *Browser) listenAnyPort() error {
++	conn, err := net.ListenPacket("udp4", ":0")
++	if err != nil {
++		return err
++	}
++	b.Recv, b.Sends = conn, []net.PacketConn{conn}
++	return nil
++}
++
+ // Query - direct Discovery request on device IP-address. Works even over VPN.
+ func Query(host, service string) (entry *ServiceEntry, err error) {
+ 	conn, err := net.ListenPacket("udp4", ":0") // shouldn't use ":5353"
+diff -ruN a/pkg/mdns/client_test.go b/pkg/mdns/client_test.go
+--- a/pkg/mdns/client_test.go	2026-12-30 15:27:52.550722103 +0000
++++ b/pkg/mdns/client_test.go	2026-12-30 16:48:07.975499610 +0000
+@@ -217,3 +217,36 @@
+ }
+ 
+ func (c *dnsTestPackets) SetDeadline(time.Time) error { return nil }
++
++// A device answers a question from any port at that port.
++func TestBrowseFromAnyPort(t *testing.T) {
++	device, err := net.ListenPacket("udp4", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer device.Close()
++	go func() {
++		buf := make([]byte, mdnsReceiveSize)
++		_, from, err := device.ReadFrom(buf)
++		if err != nil {
++			return
++		}
++		answer := dnsMessage{flags: dnsFlagQR}
++		appendEntry(&answer, &ServiceEntry{Name: "Camera", Port: 4321, Info: map[string]string{"id": "1"}}, ServiceHAP, net.IPv4(127, 0, 0, 1))
++		packet, _ := answer.pack()
++		_, _ = device.WriteTo(packet, from)
++	}()
++	b := Browser{Service: ServiceHAP, Addr: device.LocalAddr(), RecvTimeout: time.Second, SendTimeout: sendTimeout}
++	if err = b.listenAnyPort(); err != nil {
++		t.Fatal(err)
++	}
++	defer b.Close()
++	var found string
++	_ = b.Browse(func(entry *ServiceEntry) bool {
++		found = entry.Addr()
++		return true
++	})
++	if found != "127.0.0.1:4321" {
++		t.Fatalf("found %q", found)
++	}
++}
+diff -ruN a/pkg/rtsp/conn.go b/pkg/rtsp/conn.go
+--- a/pkg/rtsp/conn.go	2026-12-30 15:27:52.560820496 +0000
++++ b/pkg/rtsp/conn.go	2026-12-30 15:27:52.663120693 +0000
+@@ -29,6 +29,7 @@
+ 	Keyframe    string // how video tracks request keyframes
+ 	Media       string
+ 	PacketSize  uint16
++	Replay      core.ReplayMode // what a new reader gets from a source with `#gop=1`
+ 	SessionName string
+ 	Timeout     time.Duration
+ 	Transport   string // custom transport support, ex. RTSP over WebSocket
+diff -ruN a/pkg/rtsp/consumer.go b/pkg/rtsp/consumer.go
+--- a/pkg/rtsp/consumer.go	2026-12-30 15:27:52.560899007 +0000
++++ b/pkg/rtsp/consumer.go	2026-12-30 15:27:52.663187416 +0000
+@@ -98,7 +98,11 @@
+ 		sender.Handler = c.packetWriter(track.Codec, channel, codec.PayloadType)
+ 	}
+ 
+-	sender.HandleRTP(track)
++	sender.Replay = c.Replay
++	sender.Bind(track)
++	if c.mode == core.ModeActiveProducer {
++		sender.Start()
++	} // a server starts its senders on PLAY, until then they collect
+ 
+ 	c.Senders = append(c.Senders, sender)
+ 	return nil
+diff -ruN a/pkg/rtsp/server.go b/pkg/rtsp/server.go
+--- a/pkg/rtsp/server.go	2026-12-30 15:27:52.561413622 +0000
++++ b/pkg/rtsp/server.go	2026-12-30 15:27:52.663252120 +0000
+@@ -214,6 +214,11 @@
+ 			res := &tcp.Response{Request: req}
+ 			err = c.WriteResponse(res)
+ 			c.playOK.Store(true)
++			if c.mode == core.ModePassiveConsumer {
++				for _, track := range c.Senders {
++					track.Start()
++				}
++			}
+ 			return err
+ 
+ 		case MethodTeardown:
+@@ -230,7 +235,10 @@
+ 
+ func reqTrackID(req *tcp.Request) int {
+ 	var s string
+-	if req.URL.RawQuery != "" {
++	if req.URL.Fragment != "" {
++		// ffmpeg keeps `#options` meant for go2rtc and adds the track after them
++		s = req.URL.Fragment
++	} else if req.URL.RawQuery != "" {
+ 		s = req.URL.RawQuery
+ 	} else {
+ 		s = req.URL.Path
+diff -ruN a/pkg/rtsp/trackid_test.go b/pkg/rtsp/trackid_test.go
+--- a/pkg/rtsp/trackid_test.go	1970-01-01 00:00:00.000000000 +0000
++++ b/pkg/rtsp/trackid_test.go	2026-12-30 15:27:52.663281081 +0000
+@@ -0,0 +1,26 @@
++package rtsp
++
++import (
++	"net/url"
++	"testing"
++
++	"github.com/AlexxIT/go2rtc/pkg/tcp"
++)
++
++func TestReqTrackID(t *testing.T) {
++	for raw, want := range map[string]int{
++		"rtsp://127.0.0.1:8554/cam/trackID=1":                    1,
++		"rtsp://127.0.0.1:8554/cam?video&audio/trackID=1":        1,
++		"rtsp://127.0.0.1:8554/cam#keyframe=resetup/trackID=1":   1,
++		"rtsp://127.0.0.1:8554/cam?video#keyframe=fir/trackID=0": 0,
++		"rtsp://127.0.0.1:8554/cam#keyframe=resetup":             -1,
++	} {
++		u, err := url.Parse(raw)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if got := reqTrackID(&tcp.Request{URL: u}); got != want {
++			t.Errorf("%s: got %d, want %d", raw, got, want)
++		}
++	}
++}
+diff -ruN a/pkg/srtp/keyframe.go b/pkg/srtp/keyframe.go
+--- a/pkg/srtp/keyframe.go	1970-01-01 00:00:00.000000000 +0000
++++ b/pkg/srtp/keyframe.go	2026-12-30 15:30:11.375314990 +0000
+@@ -0,0 +1,118 @@
++package srtp
++
++import (
++	"sync"
++	"time"
++
++	"github.com/AlexxIT/go2rtc/pkg/h264"
++	"github.com/pion/rtcp"
++	"github.com/pion/rtp"
++)
++
++// RequestKeyframe asks the camera for a full picture, with RTCP PLI or FIR.
++// SRTCP wants a compound packet that starts with a report.
++func (s *Session) RequestKeyframe(fir bool) error {
++	report := &rtcp.ReceiverReport{SSRC: s.Local.SSRC}
++	var ask rtcp.Packet = &rtcp.PictureLossIndication{SenderSSRC: s.Local.SSRC, MediaSSRC: s.Remote.SSRC}
++	if fir {
++		s.firSeq++
++		ask = &rtcp.FullIntraRequest{
++			SenderSSRC: s.Local.SSRC, MediaSSRC: s.Remote.SSRC,
++			FIR: []rtcp.FIREntry{{SSRC: s.Remote.SSRC, SequenceNumber: s.firSeq}},
++		}
++	}
++	b, err := rtcp.Marshal([]rtcp.Packet{report, ask})
++	if err != nil {
++		return err
++	}
++	return s.writeRTCP(b)
++}
++
++// Keyframer asks for a full picture when a video packet got lost, until one arrived whole.
++// Without it, H264 stays broken until the camera's next full picture, which can take ten seconds.
++type Keyframer struct {
++	Ask func(reason string)
++
++	mu      sync.Mutex
++	seq     uint16
++	started bool
++	broken  bool // a picture is missing, and no full one came since
++	inKey   bool
++	gap     bool // a packet is missing before this one, in the same picture
++	askedAt time.Time
++	wait    time.Duration // before asking again
++	lostAt  time.Time
++}
++
++// A full picture is ten times as large as others, and on a weak connection it loses packets too. Asking for one more all
++// the time would keep that connection overloaded, so it asks less and less until nothing was lost for a while.
++const (
++	askInterval = 500 * time.Millisecond
++	askSlowest  = 4 * time.Second
++	askCalm     = 10 * time.Second
++)
++
++func (k *Keyframer) Packet(p *rtp.Packet) {
++	k.mu.Lock()
++	lost := k.started && p.SequenceNumber != k.seq+1
++	if k.started && int16(p.SequenceNumber-k.seq) <= 0 {
++		k.mu.Unlock()
++		return // late or double
++	}
++	k.seq = p.SequenceNumber
++	k.gap = (k.gap || lost) && !h264.HasSPS(p.Payload)
++	start := h264.IsKeyframeStart(p.Payload) && !k.gap // what is missing can be the picture settings
++	if !k.started {
++		k.started = true
++		k.broken = !start
++	}
++	if lost {
++		k.broken = true
++		k.inKey = false
++		if time.Since(k.lostAt) > askCalm {
++			k.wait = 0
++		}
++		k.lostAt = time.Now()
++	}
++	if start {
++		k.inKey = true
++	}
++	if k.inKey && p.Marker {
++		k.inKey = false
++		k.broken = false
++	}
++	if p.Marker {
++		k.gap = false
++	}
++	ask := k.broken && !k.inKey && k.mayAsk()
++	k.mu.Unlock()
++	if ask {
++		go k.Ask("lost packet")
++	}
++}
++
++// Viewer asks for a full picture because someone new is watching.
++func (k *Keyframer) Viewer() {
++	k.mu.Lock()
++	ask := k.started && !k.inKey && k.mayAsk()
++	k.mu.Unlock()
++	if ask {
++		k.Ask("new viewer")
++	}
++}
++
++// mayAsk is called with mu held, and counts as asking when it says yes.
++func (k *Keyframer) mayAsk() bool {
++	wait := askInterval
++	if k.broken {
++		wait = max(wait, k.wait)
++	}
++	if time.Since(k.askedAt) <= wait {
++		return false
++	}
++	k.askedAt = time.Now()
++	if k.broken {
++		k.wait = min(max(2*k.wait, askInterval), askSlowest)
++	}
++	return true
++}
+diff -ruN a/pkg/srtp/keyframe_test.go b/pkg/srtp/keyframe_test.go
+--- a/pkg/srtp/keyframe_test.go	1970-01-01 00:00:00.000000000 +0000
++++ b/pkg/srtp/keyframe_test.go	2026-12-30 15:30:11.752071635 +0000
+@@ -0,0 +1,169 @@
++package srtp
++
++import (
++	"net"
++	"testing"
++	"testing/synctest"
++	"time"
++
++	"github.com/pion/rtcp"
++	"github.com/pion/rtp"
++	"github.com/pion/srtp/v3"
++)
++
++// A camera loses one packet of its first full picture. It must be asked once for another, in a way it can read.
++func TestAsksForFullPicture(t *testing.T) {
++	for _, fir := range []bool{false, true} {
++		cam, _ := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
++		defer cam.Close()
++		probe, _ := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
++		address := probe.LocalAddr().String()
++		probe.Close()
++		server := NewServer(address)
++		key, salt := []byte("0123456789abcdef"), []byte("0123456789abcd")
++		camPort := uint16(cam.LocalAddr().(*net.UDPAddr).Port)
++		s := &Session{
++			Local:  &Endpoint{Addr: "127.0.0.1", MasterKey: key, MasterSalt: salt, SSRC: 11},
++			Remote: &Endpoint{Addr: "127.0.0.1", Port: camPort, MasterKey: salt[:0:0], MasterSalt: salt, SSRC: 22},
++		}
++		s.Remote.MasterKey = []byte("fedcba9876543210")
++		k := &Keyframer{Ask: func(string) { _ = s.RequestKeyframe(fir) }}
++		s.OnReadRTP = k.Packet
++		server.AddSession(s)
++
++		out, _ := srtp.CreateContext(s.Remote.MasterKey, salt, srtp.ProtectionProfileAes128CmHmacSha1_80)
++		in, _ := srtp.CreateContext(key, salt, srtp.ProtectionProfileAes128CmHmacSha1_80)
++		to, _ := net.ResolveUDPAddr("udp", address)
++		send := func(seq uint16, marker bool, payload ...byte) {
++			b, _ := (&rtp.Packet{Header: rtp.Header{Version: 2, PayloadType: 99, SequenceNumber: seq, Marker: marker, SSRC: 22}, Payload: payload}).Marshal()
++			b, _ = out.EncryptRTP(nil, b, nil)
++			_, _ = cam.WriteTo(b, to)
++			time.Sleep(2 * time.Millisecond)
++		}
++		receive := func() []rtcp.Packet {
++			b := make([]byte, 1500)
++			_ = cam.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
++			n, _, err := cam.ReadFrom(b)
++			if err != nil {
++				return nil
++			}
++			plain, err := in.DecryptRTCP(nil, b[:n], nil)
++			if err != nil {
++				t.Fatal(err)
++			}
++			p, err := rtcp.Unmarshal(plain)
++			if err != nil {
++				t.Fatal(err)
++			}
++			return p
++		}
++		send(65534, false, 28, 0x85, 1)
++		send(65535, false, 28, 5, 1)
++		send(1, true, 28, 0x45, 1) // 0 is lost, across the rollover
++		send(2, true, 0x41, 1)
++		p := receive()
++		if len(p) != 2 {
++			t.Fatalf("asked with %v", p)
++		}
++		switch ask := p[1].(type) {
++		case *rtcp.PictureLossIndication:
++			if fir || ask.MediaSSRC != 22 {
++				t.Fatal(ask)
++			}
++		case *rtcp.FullIntraRequest:
++			if !fir || ask.FIR[0].SSRC != 22 {
++				t.Fatal(ask)
++			}
++		}
++		send(3, false, 28, 0x85, 1)
++		send(4, true, 28, 0x45, 1) // a whole one
++		time.Sleep(askInterval)
++		send(5, true, 0x41, 1)
++		if p := receive(); p != nil {
++			t.Fatalf("asked again: %v", p)
++		}
++		k.Viewer()
++		if p := receive(); len(p) != 2 {
++			t.Fatal("a new viewer should ask")
++		}
++		send(7, true, 0x41, 1) // loses a picture, right after asking
++		if p := receive(); p != nil {
++			t.Fatal("asked too soon")
++		}
++		time.Sleep(askInterval)
++		send(8, true, 0x41, 1)
++		if p := receive(); len(p) != 2 {
++			t.Fatal("should ask again while broken")
++		}
++		server.DelSession(s)
++	}
++}
++
++// Without its picture settings (SPS), a full picture after a loss can't be shown.
++func TestFullPictureWithoutSettings(t *testing.T) {
++	asked := make(chan string, 9)
++	k := &Keyframer{Ask: func(reason string) { asked <- reason }}
++	send := func(seq uint16, marker bool, payload ...byte) {
++		k.Packet(&rtp.Packet{Header: rtp.Header{SequenceNumber: seq, Marker: marker}, Payload: payload})
++	}
++	expect := func(want int, why string) {
++		t.Helper()
++		time.Sleep(10 * time.Millisecond)
++		if len(asked) != want {
++			t.Fatalf("%s: asked %d times, not %d", why, len(asked), want)
++		}
++	}
++	sps, pps, idr, other := []byte{0x67, 1}, []byte{0x68, 1}, []byte{0x65, 1}, []byte{0x41, 1}
++	send(1, false, sps...)
++	send(2, false, pps...)
++	send(3, true, idr...)
++	send(4, true, other...)
++	send(6, false, pps...) // 5 was the SPS
++	send(7, true, idr...)
++	expect(1, "lost settings")
++	time.Sleep(askInterval)
++	send(8, true, other...)
++	expect(2, "still broken")
++	send(9, false, sps...)
++	send(10, false, pps...)
++	send(11, true, idr...)
++	time.Sleep(askInterval)
++	send(12, true, other...)
++	expect(2, "whole again")
++	send(14, false, sps...) // 13 was the picture before
++	send(15, true, idr...)
++	time.Sleep(askInterval)
++	send(16, true, other...)
++	expect(2, "repaired by the full picture that followed")
++}
++
++// On a weak connection no full picture arrives whole. Asking twice a second for more would keep it that way.
++func TestAsksLessWhenItDoesNotHelp(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		var asked []time.Duration
++		start := time.Now()
++		k := &Keyframer{Ask: func(string) { asked = append(asked, time.Since(start).Round(time.Second/2)) }}
++		seq := uint16(0)
++		run := func(seconds int, isLossy bool) {
++			for range seconds * 20 {
++				if seq++; isLossy {
++					seq++
++				}
++				k.Packet(&rtp.Packet{Header: rtp.Header{SequenceNumber: seq, Marker: true}, Payload: []byte{0x65, 1}})
++				time.Sleep(time.Second / 20)
++				synctest.Wait()
++			}
++		}
++		run(1, false)
++		run(30, true)
++		if len(asked) != 10 {
++			t.Fatalf("asked at %v", asked)
++		}
++		run(11, false) // calm again
++		asked = nil
++		run(1, true)
++		if len(asked) != 2 {
++			t.Fatalf("after a calm time asked at %v", asked)
++		}
++	})
++}
+diff -ruN a/pkg/srtp/reorder.go b/pkg/srtp/reorder.go
+--- a/pkg/srtp/reorder.go	1970-01-01 00:00:00.000000000 +0000
++++ b/pkg/srtp/reorder.go	2026-12-30 15:27:52.663373238 +0000
+@@ -0,0 +1,104 @@
++package srtp
++
++import (
++	"time"
++
++	"github.com/pion/rtp"
++)
++
++const (
++	reorderPackets = 32
++	reorderWait    = 60 * time.Millisecond
++)
++
++// Reorderer drops doubled packets and puts late ones back in place.
++// A missing packet holds up the next ones for a short time only.
++type Reorderer struct {
++	Output func(packet *rtp.Packet)
++	Lost   func(loss Loss)           // optional
++	Late   func(after time.Duration) // optional: a packet came after all, so waiting longer would have saved it
++
++	next    uint16
++	started bool
++	waiting map[uint16]*rtp.Packet
++	since   time.Time
++	gaveUp  map[uint16]time.Time
++}
++
++// Loss is what was missing when the reorderer stopped waiting.
++type Loss struct {
++	Missing int           // packets that did not come
++	Held    int           // packets behind them that were waiting
++	Waited  time.Duration // since the first of those
++}
++
++func (r *Reorderer) Packet(packet *rtp.Packet) {
++	seq := packet.SequenceNumber
++	if !r.started {
++		r.started = true
++		r.next = seq
++		r.waiting = map[uint16]*rtp.Packet{}
++	}
++
++	ahead := int16(seq - r.next)
++	switch {
++	case ahead < -reorderPackets*8 || ahead > reorderPackets*8:
++		r.flush() // the camera started a new sequence
++		r.next = seq
++	case ahead < 0:
++		if at, ok := r.gaveUp[seq]; ok && r.Late != nil {
++			r.Late(time.Since(at))
++		}
++		delete(r.gaveUp, seq)
++		return // doubled, or too late
++	}
++
++	if len(r.waiting) == 0 {
++		r.since = time.Now()
++	}
++	r.waiting[seq] = packet
++	r.release()
++
++	if len(r.waiting) >= reorderPackets || len(r.waiting) > 0 && time.Since(r.since) > reorderWait {
++		r.flush()
++	}
++}
++
++// release sends everything up to the first missing packet.
++func (r *Reorderer) release() {
++	for {
++		packet := r.waiting[r.next]
++		if packet == nil {
++			return
++		}
++		delete(r.waiting, r.next)
++		r.next++
++		r.since = time.Now()
++		r.Output(packet)
++	}
++}
++
++// flush gives up on the missing packets.
++func (r *Reorderer) flush() {
++	loss := Loss{Held: len(r.waiting), Waited: time.Since(r.since)}
++	now := time.Now()
++	for seq, at := range r.gaveUp {
++		if now.Sub(at) > 5*time.Second {
++			delete(r.gaveUp, seq)
++		}
++	}
++	for len(r.waiting) > 0 {
++		if r.waiting[r.next] == nil {
++			if r.gaveUp == nil {
++				r.gaveUp = map[uint16]time.Time{}
++			}
++			r.gaveUp[r.next] = now
++			r.next++
++			loss.Missing++
++		}
++		r.release()
++	}
++	if loss.Missing > 0 && r.Lost != nil {
++		r.Lost(loss)
++	}
++}
+diff -ruN a/pkg/srtp/reorder_test.go b/pkg/srtp/reorder_test.go
+--- a/pkg/srtp/reorder_test.go	1970-01-01 00:00:00.000000000 +0000
++++ b/pkg/srtp/reorder_test.go	2026-12-30 15:27:52.663402494 +0000
+@@ -0,0 +1,66 @@
++package srtp
++
++import (
++	"reflect"
++	"testing"
++	"time"
++
++	"github.com/pion/rtp"
++)
++
++func TestReorderer(t *testing.T) {
++	var got []uint16
++	r := &Reorderer{Output: func(p *rtp.Packet) { got = append(got, p.SequenceNumber) }}
++	send := func(seqs ...uint16) {
++		for _, seq := range seqs {
++			r.Packet(&rtp.Packet{Header: rtp.Header{SequenceNumber: seq}})
++		}
++	}
++
++	send(65533, 65533, 65535, 65534, 65534, 1, 0, 65535, 2) // doubled and swapped, across the rollover
++	equal(t, []uint16{65533, 65534, 65535, 0, 1, 2}, got)
++
++	got = nil
++	send(4, 5) // 3 is lost
++	equal(t, 0, len(got))
++	time.Sleep(reorderWait + 5*time.Millisecond)
++	send(6, 3, 7)
++	equal(t, []uint16{4, 5, 6, 7}, got)
++
++	got = nil
++	for i := range uint16(reorderPackets) {
++		send(9 + i) // 8 is lost, in a burst
++	}
++	equal(t, reorderPackets, len(got))
++
++	got = nil
++	send(30000, 30001) // a new sequence
++	equal(t, []uint16{30000, 30001}, got)
++}
++
++func equal(t *testing.T, want, got any) {
++	t.Helper()
++	if !reflect.DeepEqual(want, got) {
++		t.Fatalf("want %v, got %v", want, got)
++	}
++}
++
++func TestReordererTellsLostFromLate(t *testing.T) {
++	var losses []Loss
++	late := 0
++	r := &Reorderer{Output: func(*rtp.Packet) {}, Lost: func(l Loss) { losses = append(losses, l) }, Late: func(time.Duration) { late++ }}
++	send := func(seqs ...uint16) {
++		for _, seq := range seqs {
++			r.Packet(&rtp.Packet{Header: rtp.Header{SequenceNumber: seq}})
++		}
++	}
++	send(1, 1, 2, 5) // 3 and 4 are missing
++	time.Sleep(reorderWait + 5*time.Millisecond)
++	send(6, 6, 5)
++	equal(t, 1, len(losses))
++	equal(t, 2, losses[0].Missing)
++	equal(t, 2, losses[0].Held)
++	equal(t, 0, late)
++	send(3, 3) // comes after all, twice
++	equal(t, 1, late)
++}
+diff -ruN a/pkg/srtp/server.go b/pkg/srtp/server.go
+--- a/pkg/srtp/server.go	2026-12-30 15:27:52.561809902 +0000
++++ b/pkg/srtp/server.go	2026-12-30 15:27:52.663439886 +0000
+@@ -7,6 +7,8 @@
+ 	"sync"
+ )
+ 
++const readBuffer = 4 * 1024 * 1024 // all cameras share it, and at 2 Mbit/s each four fill 1 MB in a second
++
+ type Server struct {
+ 	address  string
+ 	conn     net.PacketConn
+@@ -31,18 +33,21 @@
+ 	return i
+ }
+ 
+-func (s *Server) AddSession(session *Session) {
++func (s *Server) AddSession(session *Session) error {
+ 	s.mu.Lock()
+ 	defer s.mu.Unlock()
+ 
+ 	if err := session.init(); err != nil {
+-		return
++		return err
+ 	}
+ 
+ 	if len(s.sessions) == 0 {
+ 		var err error
+ 		if s.conn, err = net.ListenPacket("udp", s.address); err != nil {
+-			return
++			return err
++		}
++		if conn, ok := s.conn.(*net.UDPConn); ok {
++			_ = conn.SetReadBuffer(readBuffer)
+ 		}
+ 		go s.handle()
+ 	}
+@@ -50,6 +55,7 @@
+ 	session.conn = s.conn
+ 
+ 	s.sessions[session.Remote.SSRC] = session
++	return nil
+ }
+ 
+ func (s *Server) DelSession(session *Session) {
+diff -ruN a/pkg/srtp/session.go b/pkg/srtp/session.go
+--- a/pkg/srtp/session.go	2026-12-30 15:27:52.561863329 +0000
++++ b/pkg/srtp/session.go	2026-12-30 15:27:52.663505306 +0000
+@@ -2,6 +2,7 @@
+ 
+ import (
+ 	"net"
++	"sync"
+ 	"time"
+ 
+ 	"github.com/pion/rtcp"
+@@ -25,6 +26,9 @@
+ 
+ 	senderRTCP rtcp.SenderReport
+ 	senderTime time.Time
++
++	rtcpMu sync.Mutex // RTCP comes from more than one place
++	firSeq uint8
+ }
+ 
+ type Endpoint struct {
+@@ -112,11 +116,21 @@
+ 	if err != nil {
+ 		return 0, err
+ 	}
+-	b, err = s.Local.srtp.EncryptRTCP(nil, b, nil)
++	return len(b), s.writeRTCP(b)
++}
++
++func (s *Session) writeRTCP(b []byte) error {
++	s.rtcpMu.Lock()
++	defer s.rtcpMu.Unlock()
++	if s.Local.srtp == nil || s.conn == nil {
++		return nil // before init call
++	}
++	b, err := s.Local.srtp.EncryptRTCP(nil, b, nil)
+ 	if err != nil {
+-		return 0, err
++		return err
+ 	}
+-	return s.conn.WriteTo(b, s.Remote.addr)
++	_, err = s.conn.WriteTo(b, s.Remote.addr)
++	return err
+ }
+ 
+ func (s *Session) ReadRTP(b []byte) {

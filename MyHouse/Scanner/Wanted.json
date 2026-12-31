@@ -1,0 +1,43 @@
+{
+  "Any room": {
+    "things": [
+      {"name": "Walls and trim", "kind": "walls"},
+      {"name": "Floor", "kind": "floor"},
+      {"name": "Ceiling", "kind": "ceiling"},
+      {"name": "Windows", "kind": "window"},
+      {"name": "Door", "kind": "door"},
+      {"name": "Ceiling light", "kind": "lamp"}
+    ],
+    "measure": ["Length", "Width", "Ceiling height", "Wall thickness at the door"]
+  },
+  "Attic": {
+    "things": [
+      {"name": "Roof slopes", "kind": "ceiling"},
+      {"name": "Floor and joists", "kind": "floor"},
+      {"name": "End walls", "kind": "walls"},
+      {"name": "Hatch or stairs", "kind": "door"}
+    ],
+    "measure": ["Length", "Width", "Height at the ridge", "Height at the eaves"]
+  },
+  "Outside": {
+    "things": [
+      {"name": "Walls and trim", "kind": "walls"},
+      {"name": "Windows", "kind": "window"},
+      {"name": "Doors", "kind": "door"},
+      {"name": "Roof", "kind": "other"},
+      {"name": "Ground and paths", "kind": "floor"},
+      {"name": "Plants", "kind": "other"},
+      {"name": "Outdoor lights", "kind": "lamp"}
+    ],
+    "measure": ["Width", "Height to the eaves"]
+  },
+  "Home/Main floor/Kitchen": {
+    "things": [
+      {"name": "Cabinets", "kind": "furniture"},
+      {"name": "Counter", "kind": "other"},
+      {"name": "Table and chairs", "kind": "furniture"},
+      {"name": "Pendants", "kind": "lamp"}
+    ],
+    "measure": ["Length", "Width", "Ceiling height", "Counter height"]
+  }
+}

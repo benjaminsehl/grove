@@ -1,0 +1,293 @@
+name: Home
+options:
+  bundleIdPrefix: com.example
+  deploymentTarget:
+    # A 2018 iPad Pro stops at iPadOS 26.
+    iOS: "26.0"
+    watchOS: "27.0"
+# What is yours, such as the app's ID.
+configFiles:
+  Debug: Settings.xcconfig
+  Release: Settings.xcconfig
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_APPROACHABLE_CONCURRENCY: YES
+    MARKETING_VERSION: "0.1"
+    CURRENT_PROJECT_VERSION: "1"
+    ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+packages:
+  # Google's WebRTC, built for Apple's platforms. Cameras' direct video needs it.
+  WebRTC:
+    url: https://github.com/stasel/WebRTC
+    exactVersion: 159.0.0
+targets:
+  Home:
+    type: application
+    platform: iOS
+    sources:
+      - App
+      - MyHouse/App
+      - NowPlaying/PlayingCard+Session.swift
+      - Shared
+      - MyHouse/Facts
+      - SharedViews
+      - path: MyHouse/floor-plans.json
+        buildPhase: resources
+      - path: MyHouse/Rooms
+        type: folder
+        buildPhase: resources
+      - path: MyHouse/Floors
+        type: folder
+        buildPhase: resources
+      - path: MyHouse/House
+        type: folder
+        buildPhase: resources
+    info:
+      path: .build/Home-Info.plist
+      properties:
+        CFBundleName: &name Grove
+        CFBundleDisplayName: *name
+        CFBundleShortVersionString: &version $(MARKETING_VERSION)
+        CFBundleVersion: &build $(CURRENT_PROJECT_VERSION)
+        AppGroup: &group $(GROVE_GROUP)
+        SpotifyClientID: $(SPOTIFY_CLIENT_ID)
+        UILaunchScreen: {}
+        ITSAppUsesNonExemptEncryption: false
+        # Lets an iPhone show 120 pictures a second while the house moves.
+        CADisableMinimumFrameDurationOnPhone: true
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        NSCameraUsageDescription: Grove uses the camera and LiDAR to scan your rooms, photograph the things in them and read the codes of new devices. Scans stay on this device until you send them.
+        # WebRTC can use a microphone, so Apple wants this text. The app never turns one on.
+        NSMicrophoneUsageDescription: Grove only plays the sound of your cameras. It never listens to you.
+        NSPhotoLibraryAddUsageDescription: Grove adds a camera’s clip to your photos when you save one.
+        NSLocationWhenInUseUsageDescription: &location Grove tells your own Home Assistant whether you’re home, and where you are while you’re out nearby, so the heating turns down when everyone has left and warms up as you come back.
+        NSLocationAlwaysAndWhenInUseUsageDescription: *location
+        # Lets Finder and the Files app copy the scans.
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        NSLocalNetworkUsageDescription: &localNetwork Grove talks to Home Assistant on your network to show and control your lights.
+        # Lets Apple's sheet find Matter devices.
+        NSBonjourServices: [_matter._tcp, _matterc._udp, _matterd._udp]
+        NSAppTransportSecurity: &transport
+          NSAllowsLocalNetworking: true
+          NSExceptionDomains:
+            # Tailscale already encrypts this traffic.
+            ts.net:
+              NSIncludesSubdomains: true
+              NSExceptionAllowsInsecureHTTPLoads: true
+    entitlements:
+      path: .build/Home.entitlements
+      properties:
+        # For the house's alerts. Xcode makes it production for TestFlight.
+        aps-environment: development
+        com.apple.developer.usernotifications.time-sensitive: true
+        # Lets the widgets use the app's sign-in and last known house.
+        com.apple.security.application-groups: [$(GROVE_GROUP)]
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: $(GROVE_ID)
+    dependencies:
+      - package: WebRTC
+      - target: Scanner
+      - target: HomeWatch
+      - target: HomeWidgets
+      - target: HomeMatter
+      - target: HomeNowPlaying
+      # iPadOS 26 doesn't have it, and has to start without it.
+      - sdk: NowPlaying.framework
+        weak: true
+  # Scanning rooms and photographing what is in them. It's a module of its own so its names stay out of the app's way.
+  Scanner:
+    type: framework
+    platform: iOS
+    sources:
+      - Scanner/App
+      - Scanner/Capture
+      - Scanner/Details
+      - Scanner/Model
+      - Scanner/Send
+      - MyHouse/Scanner
+      - SharedViews/Style.swift
+      - SharedViews/CardBackground.swift
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: $(GROVE_ID).Scanner
+      SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
+      GENERATE_INFOPLIST_FILE: YES
+  HomeWidgets:
+    type: app-extension
+    platform: iOS
+    sources:
+      - Widgets
+      - Shared
+      - MyHouse/Facts
+      - SharedViews
+      - path: MyHouse/floor-plans.json
+        buildPhase: resources
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: $(GROVE_ID).Widgets
+    info:
+      path: .build/HomeWidgets-Info.plist
+      properties:
+        CFBundleName: *name
+        CFBundleDisplayName: *name
+        CFBundleShortVersionString: *version
+        CFBundleVersion: *build
+        AppGroup: *group
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+        NSLocalNetworkUsageDescription: *localNetwork
+        NSAppTransportSecurity: *transport
+    entitlements:
+      path: .build/HomeWidgets.entitlements
+      properties:
+        com.apple.security.application-groups: [$(GROVE_GROUP)]
+  # Answers Apple's sheet for adding a Matter device.
+  HomeMatter:
+    type: app-extension
+    platform: iOS
+    sources:
+      - Matter
+      - Shared
+      - MyHouse/Facts
+      - App/Devices/DeviceRoom.swift
+      - App/Devices/MatterHouse.swift
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: $(GROVE_ID).Matter
+    info:
+      path: .build/HomeMatter-Info.plist
+      properties:
+        CFBundleName: *name
+        CFBundleDisplayName: *name
+        CFBundleShortVersionString: *version
+        CFBundleVersion: *build
+        AppGroup: *group
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.matter.support.extension.device-setup
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).MatterRequestHandler
+        NSLocalNetworkUsageDescription: *localNetwork
+        NSAppTransportSecurity: *transport
+    entitlements:
+      path: .build/HomeMatter.entitlements
+      properties:
+        com.apple.security.application-groups: [$(GROVE_GROUP)]
+  # What plays in the house, on the Lock Screen and in the Dynamic Island.
+  HomeNowPlaying:
+    type: extensionkit-extension
+    platform: iOS
+    deploymentTarget: "27.0"
+    sources:
+      - NowPlaying
+      - Shared
+      - MyHouse/Facts
+      - path: MyHouse/floor-plans.json
+        buildPhase: resources
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: $(GROVE_ID).NowPlaying
+    info:
+      path: .build/HomeNowPlaying-Info.plist
+      properties:
+        CFBundleName: *name
+        CFBundleDisplayName: *name
+        CFBundleShortVersionString: *version
+        CFBundleVersion: *build
+        AppGroup: *group
+        EXAppExtensionAttributes:
+          EXExtensionPointIdentifier: com.apple.nowplaying.remote-media
+        NSLocalNetworkUsageDescription: *localNetwork
+        NSAppTransportSecurity: *transport
+    entitlements:
+      path: .build/HomeNowPlaying.entitlements
+      properties:
+        com.apple.security.application-groups: [$(GROVE_GROUP)]
+  HomeWatch:
+    type: application
+    platform: watchOS
+    sources:
+      - Watch
+      # Small copies of the iPhone app's pictures. The Watch finds them under the same names.
+      - path: MyHouse/Watch/Floors
+        type: folder
+        buildPhase: resources
+      - path: MyHouse/Watch/Rooms
+        type: folder
+        buildPhase: resources
+      - Shared
+      - MyHouse/Facts
+      - SharedViews
+    settings:
+      PRODUCT_NAME: Home
+      PRODUCT_MODULE_NAME: HomeWatch
+      PRODUCT_BUNDLE_IDENTIFIER: $(GROVE_ID).watchkitapp
+    info:
+      path: .build/HomeWatch-Info.plist
+      properties:
+        CFBundleName: *name
+        CFBundleDisplayName: *name
+        CFBundleShortVersionString: *version
+        CFBundleVersion: *build
+        AppGroup: *group
+        WKApplication: true
+        WKCompanionAppBundleIdentifier: $(GROVE_ID)
+    entitlements:
+      path: .build/HomeWatch.entitlements
+      properties:
+        # Lets the complication read what the Watch app last saw.
+        com.apple.security.application-groups: [$(GROVE_GROUP)]
+    dependencies:
+      - target: HomeWatchFace
+  HomeWatchFace:
+    type: app-extension
+    platform: watchOS
+    sources:
+      - WatchFace
+      - Shared
+      - MyHouse/Facts
+      - SharedViews
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: $(GROVE_ID).watchkitapp.Face
+    info:
+      path: .build/HomeWatchFace-Info.plist
+      properties:
+        CFBundleName: *name
+        CFBundleDisplayName: *name
+        CFBundleShortVersionString: *version
+        CFBundleVersion: *build
+        AppGroup: *group
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    entitlements:
+      path: .build/HomeWatchFace.entitlements
+      properties:
+        com.apple.security.application-groups: [$(GROVE_GROUP)]
+  HomeTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: Tests
+    settings:
+      GENERATE_INFOPLIST_FILE: YES
+    dependencies:
+      - target: Home
+  ScannerTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: Scanner/Tests
+    settings:
+      GENERATE_INFOPLIST_FILE: YES
+    dependencies:
+      - target: Home
+      - target: Scanner
+        embed: false
+schemes:
+  Home:
+    build:
+      targets:
+        Home: all
+        HomeTests: [test]
+        ScannerTests: [test]
+    test:
+      targets: [HomeTests, ScannerTests]
