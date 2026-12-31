@@ -16,7 +16,7 @@ Everything here is about one house. It comes with an invented one. Swap any file
 ## Floor plans
 
 Name the rooms as Home Assistant does, because a floor is found by its rooms. Call the ground floor "Main floor", so that
-the garden knows where the house stands. Each room, wall and window is a box: `x` runs left to right, `y` from the
+the garden knows where the house stands. A room starts inside the outer walls, so that its name is in the middle of it. Each room, wall and window is a box: `x` runs left to right, `y` from the
 back of the house to its front, `w` is the width and `d` the depth. For a room that isn't a box, list its other parts in
 `extra_room_parts` of that floor, each with the `room` it belongs to.
 
